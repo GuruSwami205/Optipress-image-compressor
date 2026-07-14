@@ -1385,7 +1385,7 @@ Parameters:
       }, 120);
 
       try {
-        const response = await fetch('https://k7ytga7omd.execute-api.eu-north-1.amazonaws.com/prod/compress', {
+        const response = await fetch('/api/compress', {
           method: 'POST',
           body: formData
         });
@@ -1432,7 +1432,7 @@ Parameters:
     // Fetch and render logs
     async function fetchHistory() {
       try {
-        const response = await fetch('https://k7ytga7omd.execute-api.eu-north-1.amazonaws.com/prod/history');
+        const response = await fetch('/api/history');
         const list = await response.json();
         
         const tbody = document.getElementById('historyTableBody');
