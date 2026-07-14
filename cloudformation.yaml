@@ -1,0 +1,585 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  AWS 3-Tier Highly Available Image Compressor Application Infrastructure on Amazon Linux 2023.
+  Features: Apache reverse proxy, Node.js v20 (LTS) backend, RDS MySQL database, and S3 storage.
+
+Parameters:
+
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Existing EC2 KeyPair for secure SSH/SSM access to instances.
+
+  SSHLocation:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: IP range allowed to access instances (restrict to your IP for production, e.g. 1.2.3.4/32).
+    AllowedPattern: ^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/(\d{1,2})$
+
+  AppInstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t2.micro, t3.micro, t3.small]
+    Description: Instance class for the Web/App servers (t3.micro is modern and Free-tier eligible).
+
+  DBInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    AllowedValues: [db.t3.micro, db.t2.micro]
+    Description: RDS instance class (db.t3.micro is Free-tier eligible).
+
+  DBName:
+    Type: String
+    Default: image_compresser_db
+    AllowedPattern: ^[a-zA-Z][a-zA-Z0-9_]*$
+    Description: Database schema name for metadata logs.
+
+  DBUsername:
+    Type: String
+    Default: admin
+    MinLength: 1
+    MaxLength: 16
+    AllowedPattern: ^[a-zA-Z][a-zA-Z0-9]*$
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 41
+    Description: Master password for RDS MySQL (min 8 characters, no special characters like @, /, or spaces).
+    AllowedPattern: ^[^"@/\s]{8,41}$
+
+  NotificationEmail:
+    Type: String
+    Description: Email address to receive CloudWatch auto-scaling/SNS alerts.
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Auto-resolves to the latest Amazon Linux 2023 (AL2023) AMI in the active region.
+
+Resources:
+
+  # ---------------------------------------------------------
+  # NETWORKING MODULE (Multi-AZ VPC Infrastructure)
+  # ---------------------------------------------------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-VPC
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-IGW
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # Public Subnets (For ALB & NAT Gateway)
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-Public-Subnet1
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.0.2.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-Public-Subnet2
+
+  # Private App Subnets (For Apache & Node.js application instances)
+  PrivateSubnetApp1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.0.3.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-Private-App1
+
+  PrivateSubnetApp2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.0.4.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-Private-App2
+
+  # Private Database Subnets (For RDS MySQL)
+  PrivateSubnetDB1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.0.5.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-Private-DB1
+
+  PrivateSubnetDB2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.0.6.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-Private-DB2
+
+  # NAT Gateway & Elastic IP
+  NatGatewayEIP:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGatewayEIP.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-NAT-GW
+
+  # Route Tables
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-Public-RT
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-Private-RT
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnetApp1Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetApp1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetApp2Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetApp2
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetDB1Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetDB1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetDB2Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetDB2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # VPC S3 Endpoint (Free internal traffic to S3 from Private Subnets)
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds:
+        - !Ref PublicRouteTable
+        - !Ref PrivateRouteTable
+
+  # ---------------------------------------------------------
+  # SECURITY GROUP RULES & ROLES
+  # ---------------------------------------------------------
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP traffic from public internet to ALB
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-ALB-SG
+
+  AppServerSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow traffic to EC2 Web Servers ONLY from ALB and SSH/SSM
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref SSHLocation
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-AppServer-SG
+
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow MySQL access only from App Servers
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref AppServerSG
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-DB-SG
+
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-EC2Role-AL2023"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: S3BucketAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt ImageCompresserBucket.Arn
+                  - !Sub "${ImageCompresserBucket.Arn}/*"
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EC2Role
+
+  # ---------------------------------------------------------
+  # STORAGE MODULE (Amazon S3 Bucket)
+  # ---------------------------------------------------------
+  ImageCompresserBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, POST, PUT, HEAD]
+            AllowedOrigins: ['*']
+            MaxAgeSeconds: 3000
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-S3-Storage
+
+  # Bucket Policy for S3 static file direct download
+  ImageCompresserBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ImageCompresserBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub "arn:aws:s3:::${ImageCompresserBucket}/*"
+
+  # ---------------------------------------------------------
+  # DATABASE MODULE (Amazon RDS MySQL)
+  # ---------------------------------------------------------
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for Multi-AZ RDS instance
+      SubnetIds:
+        - !Ref PrivateSubnetDB1
+        - !Ref PrivateSubnetDB2
+
+  RDSInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub "${AWS::StackName}-mysqldb"
+      AllocatedStorage: 20
+      DBInstanceClass: !Ref DBInstanceClass
+      Engine: mysql
+      EngineVersion: "8.0"
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      DBName: !Ref DBName
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DBSecurityGroup
+      MultiAZ: false
+      PubliclyAccessible: false
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-MySQL-RDS
+
+  # ---------------------------------------------------------
+  # LOAD BALANCING MODULE (Application Load Balancer)
+  # ---------------------------------------------------------
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${AWS::StackName}-ALB"
+      Scheme: internet-facing
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-ALB
+
+  AppTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${AWS::StackName}-TG"
+      Port: 80
+      Protocol: HTTP
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckIntervalSeconds: 30
+      HealthCheckPath: /api/health
+      HealthCheckProtocol: HTTP
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref AppTargetGroup
+
+  # ---------------------------------------------------------
+  # COMPUTE & SCALING MODULE (Auto Scaling Group & AL2023 Setup)
+  # ---------------------------------------------------------
+  AppLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${AWS::StackName}-LaunchTemplate"
+      LaunchTemplateData:
+        InstanceType: !Ref AppInstanceType
+        ImageId: !Ref LatestAmiId
+        KeyName: !Ref KeyPairName
+        IamInstanceProfile:
+          Arn: !GetAtt EC2InstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref AppServerSG
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # Write a bootstrap runner script to set up AL2023 Node.js 20 & Apache
+            cat <<'EOF' > /usr/local/bin/bootstrap-compresser.sh
+            #!/bin/bash
+            BUCKET_NAME="${ImageCompresserBucket}"
+            DIR="/var/www/image-compresser"
+
+            echo "=== AL2023 System Upgrade and Install Dependencies ==="
+            dnf update -y
+            dnf install -y httpd mysql80-community-release-el9
+
+            # Configure Apache
+            systemctl enable httpd
+            systemctl start httpd
+            echo "<html><body style='font-family:sans-serif;text-align:center;padding-top:100px;'><h2>OptiPress Deployment Running...</h2><p>Waiting for code synchronization from S3...</p></body></html>" > /var/www/html/index.html
+
+            # Wait for user code files to be uploaded to S3
+            while ! aws s3 ls s3://$BUCKET_NAME/index.html; do
+              echo "Waiting for frontend source code..."
+              sleep 15
+            done
+
+            echo "=== Synchronizing Code Files ==="
+            mkdir -p $DIR/public
+            aws s3 cp s3://$BUCKET_NAME/index.html $DIR/public/index.html
+            aws s3 cp s3://$BUCKET_NAME/server.js $DIR/server.js
+            aws s3 cp s3://$BUCKET_NAME/package.json $DIR/package.json
+
+            echo "=== Installing Node.js 20 LTS natively on AL2023 ==="
+            curl -fsSL https://rpm.nodesource.com/setup_20.x | bash -
+            dnf install -y nodejs
+
+            cd $DIR
+            npm install
+            npm install pm2 -g
+
+            # Write dynamically linked .env file
+            cat <<EOP > .env
+            PORT=8080
+            DB_HOST=${RDSInstance.Endpoint.Address}
+            DB_PORT=${RDSInstance.Endpoint.Port}
+            DB_USER=${DBUsername}
+            DB_PASSWORD=${DBPassword}
+            DB_NAME=${DBName}
+            S3_BUCKET_NAME=${ImageCompresserBucket}
+            AWS_REGION=${AWS::Region}
+            EOP
+
+            # Configure Apache Reverse Proxy (/api -> port 8080 Node server, static -> public)
+            cat <<EOP > /etc/httpd/conf.d/compresser-proxy.conf
+            ProxyPreserveHost On
+            
+            # Map /api to backend Node server
+            ProxyPass /api http://localhost:8080/api
+            ProxyPassReverse /api http://localhost:8080/api
+
+            # Serve frontend static assets from public folder
+            DocumentRoot "/var/www/image-compresser/public"
+            <Directory "/var/www/image-compresser/public">
+                AllowOverride None
+                Require all granted
+            </Directory>
+            EOP
+
+            # Remove default loading index page to let proxy work
+            rm -f /var/www/html/index.html
+            systemctl restart httpd
+
+            echo "=== Launching PM2 process ==="
+            pm2 start server.js --name "optipress-api"
+            pm2 startup systemd
+            pm2 save
+            EOF
+
+            # Make bootstrap executable and run in background to prevent LaunchTemplate timeouts
+            chmod +x /usr/local/bin/bootstrap-compresser.sh
+            /usr/local/bin/bootstrap-compresser.sh > /var/log/app-bootstrap.log 2>&1 &
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub "${AWS::StackName}-ASG"
+      VPCZoneIdentifier:
+        - !Ref PrivateSubnetApp1
+        - !Ref PrivateSubnetApp2
+      LaunchTemplate:
+        LaunchTemplateId: !Ref AppLaunchTemplate
+        Version: !GetAtt AppLaunchTemplate.LatestVersionNumber
+      MinSize: "1"
+      MaxSize: "1"
+      DesiredCapacity: "1"
+      TargetGroupARNs:
+        - !Ref AppTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      Tags:
+        - Key: Name
+          Value: ImageCompresser-App-Instance
+          PropagateAtLaunch: true
+
+  # ---------------------------------------------------------
+  # SCALING ALERTS & NOTIFICATIONS (SNS & CloudWatch)
+  # ---------------------------------------------------------
+  ScalingNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Endpoint: !Ref NotificationEmail
+          Protocol: email
+
+Outputs:
+
+  ALBDNSName:
+    Description: Public URL of the Application Load Balancer (User Entry Point)
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+
+  S3BucketName:
+    Description: AWS S3 Bucket Name for code deployment & compressed images
+    Value: !Ref ImageCompresserBucket
+
+  RDSAddress:
+    Description: Private Host endpoint address of RDS Database instance
+    Value: !GetAtt RDSInstance.Endpoint.Address

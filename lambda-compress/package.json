@@ -1,0 +1,12 @@
+{
+  "name": "optipress-compress-lambda",
+  "version": "1.0.0",
+  "description": "Lambda function for image compression",
+  "main": "index.js",
+  "dependencies": {
+    "@img/sharp-libvips-linux-arm64": "^1.0.4",
+    "@img/sharp-linux-arm64": "^0.33.5",
+    "lambda-multipart-parser": "^1.0.1",
+    "sharp": "^0.33.5"
+  }
+}

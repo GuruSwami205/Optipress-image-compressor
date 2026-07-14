@@ -1,0 +1,8 @@
+node_modules/
+lambda-compress/node_modules/
+lambda-history/node_modules/
+.env
+.env.local
+Thumbs.db
+.DS_Store
+*.zip
